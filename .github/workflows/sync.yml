@@ -1,0 +1,94 @@
+name: Sync
+
+# Keeps this mirror of scipag/HardeningKitty, as README.md says:
+#   - upstream's branches and tags pushed here without force, so a branch
+#     upstream rewrote or a tag it moved is refused, not mirrored;
+#   - a release here for each upstream release, the archive of its tag
+#     attached as is, never replaced once made.
+# Anything refused opens an issue, or comments on the one still open.
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  UPSTREAM: scipag/HardeningKitty
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch upstream
+        run: |
+          git init -q work
+          cd work
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git remote add mirror "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch -q --no-tags upstream '+refs/heads/*:refs/remotes/upstream/*'
+          git fetch -q upstream '+refs/tags/*:refs/tags/*'
+
+      # No force: a push that is not a fast-forward, or a tag that already
+      # points elsewhere here, is refused by the server and reported.
+      - name: Push branches and tags, without force
+        id: push
+        run: |
+          cd work
+          : > "$RUNNER_TEMP/refused.txt"
+          for ref in $(git for-each-ref --format='%(refname:strip=3)' refs/remotes/upstream); do
+            [ "$ref" = HEAD ] && continue
+            [ "$ref" = mirror ] && { echo "upstream branch 'mirror' not mirrored: the name is this mirror's own" >> "$RUNNER_TEMP/refused.txt"; continue; }
+            git push -q mirror "refs/remotes/upstream/$ref:refs/heads/$ref" 2>> "$RUNNER_TEMP/push.log" ||
+              echo "branch \`$ref\`: refused, upstream's history no longer contains what is mirrored here" >> "$RUNNER_TEMP/refused.txt"
+          done
+          for tag in $(git tag); do
+            git push -q mirror "refs/tags/$tag:refs/tags/$tag" 2>> "$RUNNER_TEMP/push.log" ||
+              echo "tag \`$tag\`: refused, it points somewhere else upstream now" >> "$RUNNER_TEMP/refused.txt"
+          done
+
+      - name: A release for each upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$UPSTREAM/releases" --paginate --jq '.[] | select(.draft == false) | [.tag_name, .name, (.prerelease|tostring)] | @tsv' |
+          while IFS=$'\t' read -r tag name pre; do
+            if gh release view "$tag" -R "${{ github.repository }}" > /dev/null 2>&1; then continue; fi
+            file="HardeningKitty-$tag.zip"
+            if ! curl -fsSL --retry 3 -o "$RUNNER_TEMP/$file" "https://github.com/$UPSTREAM/archive/refs/tags/$tag.zip"; then
+              echo "release \`$tag\`: its archive could not be downloaded" >> "$RUNNER_TEMP/refused.txt"; continue
+            fi
+            sum=$(sha256sum "$RUNNER_TEMP/$file" | cut -d' ' -f1 | tr a-f A-F)
+            notes="Upstream release [$tag](https://github.com/$UPSTREAM/releases/tag/$tag), mirrored. The attached file is the archive GitHub made of the tag upstream, downloaded on $(date -u +%Y-%m-%d), unchanged.
+
+          SHA256 \`$sum\`"
+            flags=(--title "${name:-$tag}" --notes "$notes" --verify-tag)
+            [ "$pre" = true ] && flags+=(--prerelease)
+            gh release create "$tag" "$RUNNER_TEMP/$file" -R "${{ github.repository }}" "${flags[@]}" --latest=false ||
+              echo "release \`$tag\`: could not be made" >> "$RUNNER_TEMP/refused.txt"
+          done
+
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -s "$RUNNER_TEMP/refused.txt" ] || exit 0
+          {
+            echo "The sync of ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} left these out:"
+            echo
+            sed 's/^/- /' "$RUNNER_TEMP/refused.txt"
+            echo
+            echo 'What is mirrored here is unchanged. Look at what changed upstream before doing anything by hand.'
+          } > "$RUNNER_TEMP/issue.md"
+          title='Upstream changed what is mirrored'
+          n=$(gh issue list -R "${{ github.repository }}" --state open --search "in:title \"$title\"" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n1)
+          if [ -n "$n" ]; then gh issue comment "$n" -R "${{ github.repository }}" --body-file "$RUNNER_TEMP/issue.md"
+          else gh issue create -R "${{ github.repository }}" --title "$title" --body-file "$RUNNER_TEMP/issue.md"; fi
+          exit 1
